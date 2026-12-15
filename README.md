@@ -67,11 +67,11 @@ Each step only runs if the previous one succeeded.
 
 ```bash
 # 1. Create a private download directory and download the script
-SCAN_DIR=$(mktemp -d /tmp/wp-db-malware-scan-script.XXXXXX)
-wget -nv -O "$SCAN_DIR/wp-db-malware-scan.sh" "https://raw.githubusercontent.com/ItsRobyn/WP-Troubleshooting-Scripts/main/wp-db-malware-scan.sh?$(date +%s)"
+SCAN_DIR=$(mktemp -d /tmp/wp-db-malware-scan-script.XXXXXX) &&
+wget -nv -O "$SCAN_DIR/wp-db-malware-scan.sh" "https://raw.githubusercontent.com/ItsRobyn/WP-Troubleshooting-Scripts/main/wp-db-malware-scan.sh?$(date +%s)" &&
 
 # 2. Run it from the WordPress root
-cd /path/to/wordpress-root
+cd /path/to/wordpress-root &&
 bash "$SCAN_DIR/wp-db-malware-scan.sh"
 ```
 

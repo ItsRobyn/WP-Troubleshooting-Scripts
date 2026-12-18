@@ -43,41 +43,36 @@ cd /path/to/wordpress-root     # e.g. htdocs or public_html
 ls wp-config.php               # must exist
 ```
 
-The script itself does **not** need to be in that directory, and should not be (see below).
+The script itself does **not** need to be in that directory, and should not be. The download command below stores it under `/tmp` instead.
 
-#### Download and run in one step
+#### Step 1: Download the script
 
 From the WordPress root, paste this exactly as shown:
 
 ```bash
-SCAN_DIR=$(mktemp -d /tmp/wp-db-malware-scan-script.XXXXXX) && wget -nv -O "$SCAN_DIR/wp-db-malware-scan.sh" "https://raw.githubusercontent.com/ItsRobyn/WP-Troubleshooting-Scripts/main/wp-db-malware-scan.sh?$(date +%s)" && bash "$SCAN_DIR/wp-db-malware-scan.sh"
+SCAN_DIR=$(mktemp -d /tmp/wp-db-malware-scan-script.XXXXXX) && wget -nv -O "$SCAN_DIR/wp-db-malware-scan.sh" "https://raw.githubusercontent.com/ItsRobyn/WP-Troubleshooting-Scripts/main/wp-db-malware-scan.sh?$(date +%s)"
 ```
 
 What it does:
 
 1. **Creates a private download directory.** `mktemp -d` makes a new `/tmp/wp-db-malware-scan-script.XXXXXX` directory (mode 700) and stores its path in `SCAN_DIR`.
-2. **Downloads the script into it.** It always downloads the latest version from `main`; the `?$(date +%s)` suffix only avoids cached copies. `-nv` keeps errors visible.
-3. **Runs the scan from your current directory,** which should be the WordPress root.
+2. **Downloads the script into it,** but only if the directory was created. It always downloads the latest version from `main`; the `?$(date +%s)` suffix only avoids cached copies. `-nv` keeps errors visible.
 
-Each step only runs if the previous one succeeded.
+> **Make sure the download succeeded before you continue.** A successful download prints a single line ending in `-> "/tmp/wp-db-malware-scan-script.XXXXXX/wp-db-malware-scan.sh" [1]`. If you see an error from `mktemp` or `wget` instead (for example `ERROR 404: Not Found.`), don't run step 2: fix the problem and run step 1 again.
 
 > **Do not replace `XXXXXX` yourself.** `mktemp` swaps it for random characters, and each run of the command creates a new, unique directory.
 
-#### Download and run separately
+#### Step 2: Run the scan
+
+Still in the WordPress root, and in the same SSH session as step 1:
 
 ```bash
-# 1. Create a private download directory and download the script
-SCAN_DIR=$(mktemp -d /tmp/wp-db-malware-scan-script.XXXXXX) &&
-wget -nv -O "$SCAN_DIR/wp-db-malware-scan.sh" "https://raw.githubusercontent.com/ItsRobyn/WP-Troubleshooting-Scripts/main/wp-db-malware-scan.sh?$(date +%s)" &&
-
-# 2. Run it from the WordPress root
-cd /path/to/wordpress-root &&
 bash "$SCAN_DIR/wp-db-malware-scan.sh"
 ```
 
 #### Rerun and find the downloaded script
 
-To rerun the scan in the **same SSH session**, reuse the downloaded copy:
+To rerun the scan in the **same SSH session**, run the step 2 command again. It reuses the downloaded copy, so there's no need to download it again:
 
 ```bash
 bash "$SCAN_DIR/wp-db-malware-scan.sh"
@@ -100,7 +95,7 @@ The scanner uses two kinds of private directories under `/tmp`:
 
 | Directory | Created by | Contains |
 |---|---|---|
-| `/tmp/wp-db-malware-scan-script.XXXXXX/` | The download command (once per download) | The downloaded `wp-db-malware-scan.sh` |
+| `/tmp/wp-db-malware-scan-script.XXXXXX/` | The download command in step 1 (once per download) | The downloaded `wp-db-malware-scan.sh` |
 | `/tmp/wp-db-malware-scan-output.XXXXXX/` | The scanner itself (once per scan) | The report, plus temporary files during the scan |
 
 Example:
@@ -151,7 +146,7 @@ less /tmp/wp-db-malware-scan-output.Qw34Er/wp-db-malware-scan-2026-01-15-093012-
 
 > **`/tmp` is temporary storage, not an archive.** Files there may be removed by the platform's cleanup processes at any time, with no guaranteed retention period. If a report needs to be kept, save its relevant findings according to your team's data-handling practices.
 
-> **Reports from earlier versions may still be in the webroot.** Versions before 1.3.5 saved `wp-db-malware-scan-*.txt` reports in the current directory (usually the webroot), where they can be downloaded publicly. The current version does not remove them. See [Cleanup](#cleanup) to find and delete them.
+> **Reports from earlier versions may still be in the webroot.** Versions before 1.3.6 saved `wp-db-malware-scan-*.txt` reports in the current directory (usually the webroot), where they can be downloaded publicly. The current version does not remove them. See [Cleanup](#cleanup) to find and delete them.
 
 ---
 
@@ -161,8 +156,8 @@ The scanner **never falls back to writing reports in the current directory** (th
 
 | Scenario | What you see | Exit status | What's left behind |
 |---|---|---|---|
-| Download directory can't be created | An error from `mktemp`. Nothing is downloaded or run. | Non-zero | Nothing |
-| Download fails (network, 404, …) | A `wget` error such as `ERROR 404: Not Found.` The scan does not run. | Non-zero (`wget` uses 8 for server errors) | The script directory, possibly with an empty or partial file |
+| Download directory can't be created | An error from `mktemp`. Nothing is downloaded. Don't run step 2. | Non-zero | Nothing |
+| Download fails (network, 404, …) | A `wget` error such as `ERROR 404: Not Found.` Don't run step 2. | Non-zero (`wget` uses 8 for server errors) | The script directory, possibly with an empty or partial file |
 | `php` or `wp` not installed | `✗ php not found — cannot continue` or `✗ wp (WP-CLI) not found — install it first: …` | `1` | An output directory with an empty report and a `.raw-output` file |
 | Not in the WordPress root | `✗ wp-config.php not found — run this script from your WordPress root directory` | `1` | An output directory with an empty report and a `.raw-output` file |
 | Database connection check fails | `⚠ wp db query connectivity check failed — SQL checks below may be unreliable`. **The scan continues.** | Can be `0` | A report (see warning below) |
@@ -176,11 +171,11 @@ The scanner **never falls back to writing reports in the current directory** (th
 less -R /tmp/wp-db-malware-scan-output.Qw34Er/.raw-output
 ```
 
-**Checking the exit status.** Run this straight after the scan or the one-step command:
+**Checking the exit status.** Run this straight after the download (step 1) or the scan (step 2):
 
 ```bash
 echo $?
-# 0 = the scan ran and the report was saved
+# 0 = the step succeeded; after step 2, the scan ran and the report was saved
 # anything else = something failed; read the messages above it
 ```
 
@@ -211,7 +206,7 @@ ls -l /tmp/wp-db-malware-scan-output.*/ 2>/dev/null    # reports, newest timesta
 
 ```bash
 echo "$SCAN_DIR"                  # confirm it's the directory you mean
-rm -rf -- "$SCAN_DIR"
+rm -rf -- "${SCAN_DIR:?}"         # refuses to run if SCAN_DIR is unset or empty
 
 rm -rf -- /tmp/wp-db-malware-scan-script.Ab12Cd
 ```
@@ -267,7 +262,7 @@ Limitations:
 
 ## SSL/DNS checker
 
-[`ssl-dns-check.sh`](ssl-dns-check.sh) (v2.1.0) checks whether a domain is ready for SSL provisioning. It runs on **your local machine**, not on the site's server.
+[`ssl-dns-check.sh`](ssl-dns-check.sh) (v2.1.1) checks whether a domain is ready for SSL provisioning. It runs on **your local machine**, not on the site's server.
 
 **Requirements:**
 - `bash`, `curl`, `dig`, `openssl` and `python3`.
@@ -286,9 +281,9 @@ Limitations:
 1. **WHOIS:** registrar, registration, update and expiry dates, days until expiry, and transfer lock status.
 2. **SSL certificates (bare and `www`):** issuer, validity dates, days until expiry, TLS version, and whether the certificate covers the name.
 3. **A records:** whether they point to the expected ranges (`199.16.172.1–254`, `199.16.173.1–254`). For Cloudflare-proxied IPs, it queries `/.well-known/hosting-provider`.
-4. **Problematic records:** AAAA, CAA, DS or DNSKEY present on either name.
-5. **DNSSEC:** DNSKEY records, RRSIG records and the AD flag.
-6. **Summary:** passing checks, issues to resolve, and common fixes.
+4. **Problematic records:** AAAA records must be absent on either name. CAA records are fine if their `issue` entries allow **both** `letsencrypt.org` and `pki.goog`; otherwise the missing CA is reported as an issue. No CAA records at all also passes.
+5. **DNSSEC:** DNSSEC that is off passes. DNSSEC that is signed and validates correctly (AD flag from `8.8.8.8`) is listed under **To note** as "should be fine for SSL", not as an issue. Broken DNSSEC is an issue: a `SERVFAIL` that clears when validation is switched off (`+cd`), a signed zone with no chain of trust, or a DS record at the registrar for an unsigned zone. For names that are CNAMEs (common for `www`), the CNAME record itself is checked, so an unsigned target doesn't cause a false failure.
+6. **Summary:** passing checks, things to note, issues to resolve, and common fixes.
 
 DNS queries use Google's public resolver (`8.8.8.8`).
 

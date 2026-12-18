@@ -9,8 +9,9 @@
 #   • WHOIS domain registration info (registrar, dates, expiry, lock)
 #   • SSL certificate validity on both bare and www domains
 #   • A records point to the expected IP range (199.16.172.x / 199.16.173.x)
-#   • No AAAA, CAA, DS, or DNSKEY records present
-#   • DNSSEC is not enabled
+#   • No AAAA records present
+#   • CAA records (if any) allow both letsencrypt.org and pki.goog
+#   • DNSSEC is either off, or signed and validating correctly (broken = issue)
 #
 # Requirements: curl, dig, openssl, python3, whois (optional)
 # All reads. Zero writes. Safe for production.
@@ -87,6 +88,7 @@ PYEOF
 # ── Global tracking ───────────────────────────────────────────
 declare -a POSITIVES=()
 declare -a ISSUES=()
+declare -a NOTICES=()   # worth knowing, but not a problem
 SSL_BARE_OK=false
 SSL_WWW_OK=false
 
@@ -108,7 +110,7 @@ echo -e "  │${SEC}                    ssl-dns-check.sh                      ${
 echo -e "  │${SEC}                       By Robyn                           ${PRI}│"
 echo -e "  └──────────────────────────────────────────────────────────┘${RST}"
 echo ""
-printf "  ${BLD}%-20s${RST} %s\n" "Version"     "2.1.0"
+printf "  ${BLD}%-20s${RST} %s\n" "Version"     "2.1.1"
 printf "  ${BLD}%-20s${RST} %s\n" "Generated"   "$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 printf "  ${BLD}%-20s${RST} %s\n" "Bare domain" "$BARE_DOMAIN"
 printf "  ${BLD}%-20s${RST} %s\n" "WWW domain"  "$WWW_DOMAIN"
@@ -404,7 +406,7 @@ check_a_records "$WWW_DOMAIN"
 # ─────────────────────────────────────────────────────────────
 section "4. PROBLEMATIC RECORD TYPES"
 
-note "The following record types must be absent for SSL provisioning to function"
+note "AAAA records must be absent; CAA records, if present, must allow Let's Encrypt and Google"
 echo ""
 
 check_absent() {
@@ -426,12 +428,52 @@ check_absent() {
     fi
 }
 
+# CAA records list which certificate authorities may issue certificates for a
+# domain. Pressable certificates can come from Let's Encrypt (letsencrypt.org)
+# or Google Trust Services (pki.goog), so CAA records are fine as long as their
+# "issue" entries allow BOTH. No CAA records at all means any CA may issue.
+check_caa() {
+    local d="$1"
+    local result
+    # Same CNAME-artifact filter as check_absent.
+    result=$(dig +short CAA "$d" @8.8.8.8 2>/dev/null | grep -v '\.$' | head -20 || true)
+
+    if [[ -z "$result" ]]; then
+        good "No CAA records on ${d}"
+        return
+    fi
+
+    # Each line looks like: 0 issue "letsencrypt.org; accounturi=..."
+    # Keep only "issue" entries (not "issuewild" or "iodef"), take the CA name
+    # before any ';' parameters, strip quotes and lowercase it.
+    local allowed
+    allowed=$(echo "$result" | awk 'tolower($2) == "issue" { $1=""; $2=""; print }' \
+              | tr -d '"' | cut -d';' -f1 | sed 's/[[:space:]]//g' | tr '[:upper:]' '[:lower:]' \
+              | sort -u || true)
+
+    local missing=()
+    echo "$allowed" | grep -qx 'letsencrypt.org' || missing+=("letsencrypt.org")
+    echo "$allowed" | grep -qx 'pki.goog'        || missing+=("pki.goog")
+
+    if (( ${#missing[@]} == 0 )); then
+        good "CAA records present on ${d} — they allow Let's Encrypt and Google, so this is fine"
+        while IFS= read -r r; do
+            [[ -n "$r" ]] && note "  ${r}"
+        done <<< "$result"
+    else
+        bad "CAA records on ${d} do not allow: ${missing[*]}"
+        note "Issue: certificates can't be issued by a CA the CAA records leave out"
+        while IFS= read -r r; do
+            [[ -n "$r" ]] && note "  ${r}"
+        done <<< "$result"
+        ISSUES+=("DNS: CAA records on ${d} do not allow ${missing[*]} — add issue records for both letsencrypt.org and pki.goog, or remove CAA")
+    fi
+}
+
 for dom in "$BARE_DOMAIN" "$WWW_DOMAIN"; do
     echo -e "  ${BLD}${dom}${RST}"
     check_absent "$dom" "AAAA"   "IPv6 addresses can break SSL provisioning"
-    check_absent "$dom" "CAA"    "May prevent the certificate authority from issuing"
-    check_absent "$dom" "DS"     "DS records signal DNSSEC delegation — blocks certificate management"
-    check_absent "$dom" "DNSKEY" "Indicates the zone is cryptographically signed with DNSSEC"
+    check_caa    "$dom"
 done
 
 # ─────────────────────────────────────────────────────────────
@@ -439,51 +481,76 @@ done
 # ─────────────────────────────────────────────────────────────
 section "5. DNSSEC STATUS"
 
-note "DNSSEC must be fully disabled for SSL provisioning to work"
+note "DNSSEC that is signed and validates correctly is fine; broken DNSSEC blocks SSL provisioning"
 echo ""
 
+# Works out one of these for a name, using Google's validating resolver (8.8.8.8):
+#   • not active        — no signatures and no DS record            → passing
+#   • signed properly   — signed and the resolver validates it (AD) → noted, should be fine
+#   • broken            — validation fails (SERVFAIL), signed but no
+#                         chain of trust, or DS record but unsigned  → issue
 check_dnssec() {
     local d="$1"
     echo -e "  ${BLD}${d}${RST}"
-    local dnssec_found=false
 
-    # Check: DNSKEY records (zone signing keys) — reported here for visibility;
-    # the issue is already tracked via section 4's problematic-record check
-    local dnskey
-    dnskey=$(dig +short DNSKEY "$d" @8.8.8.8 2>/dev/null | grep -v '\.$' | head -3 || true)
-    if [[ -n "$dnskey" ]]; then
-        bad "DNSKEY records found — zone is cryptographically signed"
-        dnssec_found=true
-    else
-        good "No DNSKEY records"
+    # 1. Does the name resolve at all through a validating resolver?
+    #    SERVFAIL that goes away with +cd ("checking disabled") means the
+    #    DNSSEC signatures don't match — the classic stale DS record after a
+    #    DNS provider move.
+    local status cd_status
+    status=$(dig A "$d" @8.8.8.8 2>/dev/null | grep -o 'status: [A-Z]*' | awk '{print $2}' | head -1 || true)
+    if [[ "$status" == "SERVFAIL" ]]; then
+        cd_status=$(dig +cd A "$d" @8.8.8.8 2>/dev/null | grep -o 'status: [A-Z]*' | awk '{print $2}' | head -1 || true)
+        if [[ "$cd_status" == "NOERROR" ]]; then
+            bad "DNSSEC validation FAILS — lookups only work with validation switched off"
+            note "Usually a DS record at the registrar that doesn't match the zone's keys"
+            ISSUES+=("DNSSEC: validation fails for ${d} (SERVFAIL) — fix or remove the DS record at the registrar")
+        else
+            bad "Lookup fails (SERVFAIL) even with validation off — DNS itself is broken"
+            ISSUES+=("DNS: ${d} returns SERVFAIL — nameservers not answering correctly")
+        fi
+        return
     fi
 
-    # Check: RRSIG in A record response (signed zone)
-    local rrsig
-    rrsig=$(dig +dnssec A "$d" @8.8.8.8 2>/dev/null \
-            | grep -E "^[^;].*[[:space:]]RRSIG[[:space:]]" | head -2 || true)
-    if [[ -n "$rrsig" ]]; then
-        bad "RRSIG records in A query response — zone signing active"
-        dnssec_found=true
-        ISSUES+=("DNSSEC: RRSIG records present for ${d}")
-    else
-        good "No RRSIG records in A response"
+    # 2. Is the name signed, and does the resolver validate it?
+    #    If the name is a CNAME (common for www), look at the CNAME record
+    #    itself: the target (e.g. a Pressable hostname) can be unsigned, which
+    #    would clear the AD flag on an A lookup even though this zone is fine.
+    local qtype="A"
+    if [[ -n "$(dig +short CNAME "$d" @8.8.8.8 2>/dev/null || true)" ]]; then
+        qtype="CNAME"
     fi
+    local answer rrsig flags_line ad=false
+    answer=$(dig +dnssec "$qtype" "$d" @8.8.8.8 2>/dev/null || true)
+    rrsig=$(echo "$answer" | grep -E "^[^;].*[[:space:]]RRSIG[[:space:]]" | head -1 || true)
+    flags_line=$(echo "$answer" | grep "^;; flags:" | head -1 || true)
+    echo "$flags_line" | grep -qw "ad" && ad=true
 
-    # Check: AD (Authenticated Data) flag — full DNSSEC chain of trust
-    local flags_line
-    flags_line=$(dig +dnssec A "$d" @8.8.8.8 2>/dev/null | grep "^;; flags:" | head -1 || true)
-    if echo "$flags_line" | grep -qwi "ad"; then
-        bad "AD flag set in DNS response — DNSSEC chain of trust is established"
+    # 3. Is there a DS record at the parent (registrar side)? Only exists at a
+    #    zone's apex, so it's normally empty for www.
+    local ds
+    ds=$(dig +short DS "$d" @8.8.8.8 2>/dev/null | grep -v '\.$' | head -2 || true)
+
+    if [[ -z "$rrsig" && -z "$ds" ]]; then
+        good "DNSSEC not active"
+        POSITIVES+=("DNSSEC not active on ${d}")
+    elif [[ -n "$rrsig" ]] && $ad; then
+        warn "DNSSEC is enabled and signed properly (validates via 8.8.8.8) — should be fine for SSL"
         note "$flags_line"
-        dnssec_found=true
-        ISSUES+=("DNSSEC: AD flag set for ${d} — full DNSSEC validation active")
-    else
-        good "AD flag not set — no active DNSSEC validation"
+        [[ -n "$ds" ]] && note "DS record present at registrar"
+        NOTICES+=("DNSSEC: enabled on ${d} but signed properly — should not affect SSL")
+    elif [[ -n "$rrsig" ]]; then
+        bad "Zone is signed but not validated — no chain of trust"
+        note "Usually no DS record at the registrar, or one that doesn't match"
         [[ -n "$flags_line" ]] && note "$flags_line"
+        ISSUES+=("DNSSEC: ${d} is signed but doesn't validate — add the correct DS record at the registrar, or disable DNSSEC")
+    else
+        bad "DS record at registrar but the zone isn't signed"
+        while IFS= read -r r; do
+            [[ -n "$r" ]] && note "  ${r}"
+        done <<< "$ds"
+        ISSUES+=("DNSSEC: DS record for ${d} but the zone isn't signed — remove the DS record at the registrar")
     fi
-
-    $dnssec_found || POSITIVES+=("DNSSEC not active on ${d}")
 }
 
 check_dnssec "$BARE_DOMAIN"
@@ -504,6 +571,12 @@ if (( ${#POSITIVES[@]} > 0 )); then
     echo ""
 fi
 
+if (( ${#NOTICES[@]} > 0 )); then
+    echo -e "  ${PRI}⚠ To note:${RST}"
+    for n in "${NOTICES[@]}"; do warn "$n"; done
+    echo ""
+fi
+
 if (( ${#ISSUES[@]} > 0 )); then
     echo -e "  ${PRI}✗ Issues to resolve:${RST}"
     for issue in "${ISSUES[@]}"; do bad "$issue"; done
@@ -520,9 +593,8 @@ echo -e "  ${GRY}↳ Common resolutions:${RST}"
 echo -e "  ${GRY}  • Wrong A record IP : Update DNS to 199.16.172.x or 199.16.173.x${RST}"
 echo -e "  ${GRY}  • Cloudflare proxy  : Disable Cloudflare proxy (orange cloud → grey) or use Full SSL mode${RST}"
 echo -e "  ${GRY}  • AAAA records      : Remove IPv6 records from DNS${RST}"
-echo -e "  ${GRY}  • CAA records       : Remove entirely, or add letsencrypt.org${RST}"
-echo -e "  ${GRY}  • DS / DNSKEY       : Disable DNSSEC at your registrar or DNS provider${RST}"
-echo -e "  ${GRY}  • DNSSEC            : Disable at registrar — changes may take up to 48 hrs${RST}"
+echo -e "  ${GRY}  • CAA records       : Remove, or allow both letsencrypt.org and pki.goog${RST}"
+echo -e "  ${GRY}  • Broken DNSSEC     : Fix the DS record at the registrar, or disable DNSSEC — may take up to 48 hrs${RST}"
 echo -e "  ${GRY}  • Domain expiry     : Renew registration via your registrar immediately${RST}"
 echo ""
 
